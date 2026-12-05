@@ -1,0 +1,182 @@
+FINAL EXAM QUERIES:
+Matthew Eleazar
+
+Q1: Is there evidence of redlining in Dallas County? 
+
+SELECT
+  d.Race                                        AS BorrowerRace,
+  br.NeighborhoodRace                           AS BranchNeighborhoodRace,
+  br.NeighborhoodIncome                         AS BranchNeighborhoodIncome,
+  COUNT(ls.LoanNumber)                          AS LoanCount,
+  ROUND(AVG(ls.InitialApprovalAmount), 2)       AS AvgLoanAmount, -- round 2 dec places
+  ROUND(SUM(ls.InitialApprovalAmount), 2)       AS TotalLoanAmount, -- round 2 dec places
+  SUM(COUNT(ls.LoanNumber)) OVER (
+    PARTITION BY br.NeighborhoodRace, br.NeighborhoodIncome
+  )                                             AS AreaTotalLoans, -- How many loans were taken in that area across races (regardless of race)
+  ROUND(
+    COUNT(ls.LoanNumber) /
+    NULLIF(SUM(COUNT(ls.LoanNumber)) OVER (
+      PARTITION BY br.NeighborhoodRace, br.NeighborhoodIncome
+    ), 0) * 100, 2
+  )                                             AS PctOfAreaLoans, -- loans for this race in the area / total loans in this area across all races
+  RANK() OVER (
+    PARTITION BY d.Race
+    ORDER BY COUNT(ls.LoanNumber) DESC
+  ) AS LoanVolumeRank -- For each borrower race, which area types have the most loans
+FROM `classdata-324219.ppp_states.loan_status` ls
+JOIN `classdata-324219.ppp_states.demographics` d
+  ON ls.LoanNumber = d.LoanNumber
+JOIN `classdata-324219.ppp_states.lender_loan` ll
+  ON ls.LoanNumber = ll.LoanNumber
+JOIN `classdata-324219.ppp_states.branches` br
+  ON ll.OriginatingLenderLocationID = br.Uninumbr -- unique branch number same as lender location ID
+JOIN `classdata-324219.ppp_states.location` loc
+  ON ls.LoanNumber = loc.LoanNumber
+WHERE loc.County_FIPS_n = '48113' -- Dallas County
+GROUP BY
+  d.Race,
+  br.NeighborhoodRace,
+  br.NeighborhoodIncome
+ORDER BY
+  SUM(COUNT(ls.LoanNumber)) OVER (PARTITION BY d.Race) DESC, -- Total number of loans for each BorrowerRace across all neighborhood types
+  LoanVolumeRank;
+
+WHAT THE CODE DOES:
+Joins loan_status, demographics, lender_loan, branches, and location.
+Filters to Dallas County borrowers (County_FIPS_n = '48113'). Groups
+by borrower race, branch neighborhood racial composition, and branch
+neighborhood income tier. Computes LoanCount, AvgLoanAmount,
+TotalLoanAmount, AreaTotalLoans (window function partitioned by
+neighborhood race and income), PctOfAreaLoans (share of area loans
+going to each borrower race), and LoanVolumeRank (RANK() partitioned
+by borrower race).
+
+POTENTIALLY VALUABLE INSIGHT:
+If PctOfAreaLoans shows nonwhite borrowers receiving systematically
+fewer loans in white or high-income branch neighborhoods, this is
+circumstantial evidence of discriminatory lending patterns under
+ECOA and grounds for DOJ referral (Pattern of Practice Memo).
+
+Q2: Which lenders have a disproportionate share of their borrowers potentially ineligible for loan forgiveness?  
+
+SELECT * FROM(
+  SELECT
+    ll.OriginatingLender,
+    ll.OriginatingLenderState,
+    COUNT(ls.LoanNumber)                              AS TotalLoans,
+    SUM(
+      CASE WHEN ( -- Use Coalesce to fill null values with 0 (so that you dont do NULL arithmetic)
+        COALESCE(ls.UTILITIES_PROCEED, 0) +
+        COALESCE(ls.MORTGAGE_INTEREST_PROCEED, 0) +
+        COALESCE(ls.RENT_PROCEED, 0) +
+        COALESCE(ls.REFINANCE_EIDL_PROCEED, 0) +
+        COALESCE(ls.HEALTH_CARE_PROCEED, 0) +
+        COALESCE(ls.DEBT_INTEREST_PROCEED, 0)
+      ) / NULLIF(ls.InitialApprovalAmount, 0) > 0.40 -- FAQ 59: At least 60% of loan must be used for payroll
+      THEN 1 ELSE 0 END
+    )                                                 AS ViolationCount,
+    ROUND(
+      SUM(
+        CASE WHEN ( 
+          COALESCE(ls.UTILITIES_PROCEED, 0) +
+          COALESCE(ls.MORTGAGE_INTEREST_PROCEED, 0) +
+          COALESCE(ls.RENT_PROCEED, 0) +
+          COALESCE(ls.REFINANCE_EIDL_PROCEED, 0) +
+          COALESCE(ls.HEALTH_CARE_PROCEED, 0) +
+          COALESCE(ls.DEBT_INTEREST_PROCEED, 0)
+        ) / NULLIF(ls.InitialApprovalAmount, 0) > 0.40
+        THEN 1 ELSE 0 END
+      ) / NULLIF(COUNT(ls.LoanNumber), 0) * 100, 2
+    )                                                 AS ViolationRatePct,
+    ROUND(
+      SUM(
+        COALESCE(ls.UTILITIES_PROCEED, 0) +
+        COALESCE(ls.MORTGAGE_INTEREST_PROCEED, 0) +
+        COALESCE(ls.RENT_PROCEED, 0) +
+        COALESCE(ls.REFINANCE_EIDL_PROCEED, 0) +
+        COALESCE(ls.HEALTH_CARE_PROCEED, 0) +
+        COALESCE(ls.DEBT_INTEREST_PROCEED, 0)
+      ), 2 -- 2 dec places
+    )                                                 AS TotalNonPayrollSpend
+  FROM `classdata-324219.ppp_states.loan_status` ls
+  JOIN `classdata-324219.ppp_states.lender_loan` ll
+    ON ls.LoanNumber = ll.LoanNumber
+  GROUP BY
+    ll.OriginatingLender,
+    ll.OriginatingLenderState
+  HAVING COUNT(ls.LoanNumber) >= 50
+  ORDER BY ViolationRatePct DESC
+  )
+WHERE ViolationCount > 0
+
+WHAT THE CODE DOES:
+Joins loan_status to lender_loan and groups by originating lender.
+For each lender, counts loans where non-payroll spend categories
+(utilities, mortgage interest, rent, EIDL refinancing, healthcare,
+debt interest) exceed 40% of InitialApprovalAmount using CASE/WHEN
+and COALESCE. Computes ViolationCount, ViolationRatePct, and
+TotalNonPayrollSpend. Filters to lenders with 50+ loans and
+ViolationCount > 0.
+
+POTENTIALLY VALUABLE INSIGHT:
+Borrowers certified on SBA Form 2483 (p.3) that "not more than 40%
+of the forgiven amount may be for non-payroll costs." Lenders with
+high ViolationRatePct indicate clusters of borrowers likely
+ineligible for First Draw loan forgiveness.
+
+
+Q3: Which borrowers appear to have received multiple PPP loans under the same name and address, and how much time elapsed between their applications?
+
+SELECT
+  b.BorrowerName,
+  b.BorrowerAddress,
+  b.BorrowerState,
+  COUNT(b.LoanNumber)                           AS LoanCount,
+  ROUND(SUM(ls.InitialApprovalAmount), 2)       AS TotalAmountApproved,
+  ROUND(SUM(ls.ForgivenessAmount), 2)           AS TotalAmountForgiven,
+  MIN(ls.DateApproved)                          AS FirstApprovalDate,
+  MAX(ls.DateApproved)                          AS LastApprovalDate,
+  DATE_DIFF(
+    MAX(ls.DateApproved),
+    MIN(ls.DateApproved),
+    DAY
+  )                                             AS DaysBetweenApplications
+FROM `classdata-324219.ppp_states.borrowers` b
+JOIN `classdata-324219.ppp_states.loan_status` ls
+  ON b.LoanNumber = ls.LoanNumber
+JOIN `classdata-324219.ppp_states.location` loc
+  ON b.LoanNumber = loc.LoanNumber
+WHERE loc.County_FIPS_n = '48113' -- Dallas county
+GROUP BY
+  b.BorrowerName,
+  b.BorrowerAddress,
+  b.BorrowerState
+HAVING COUNT(b.LoanNumber) > 1
+ORDER BY DaysBetweenApplications ASC, LoanCount DESC, TotalAmountApproved DESC;
+
+WHAT THE CODE DOES:
+Joins borrowers, loan_status, and location, filtering to Dallas
+County (County_FIPS_n = '48113'). Groups by BorrowerName,
+BorrowerAddress, and BorrowerState. Returns only groups with more
+than one loan number (HAVING COUNT > 1). Computes TotalAmountApproved,
+TotalAmountForgiven, FirstApprovalDate, LastApprovalDate, and
+DaysBetweenApplications via DATE_DIFF. Orders by days elapsed
+ascending to surface the most suspicious cases first.
+
+POTENTIALLY VALUABLE INSIGHT:
+Same-draw duplicates directly violate the First Draw certification.
+DaysBetweenApplications near zero means the First Draw could not
+have been fully spent before the Second was requested, violating
+FAQ #61's eligibility condition.
+
+CITATIONS:
+- First Draw Borrower Application Form (SBA Form 2483, p. 3) —
+  Borrower Certifications: "The Applicant has not and will not
+  receive another loan under the Paycheck Protection Program,
+  section 7(a)(36) of the Small Business Act
+  (15 U.S.C. 636(a)(36))."
+- PPP FAQ #60: Second Draw applicants must certify they are not
+  presently involved in bankruptcy proceedings.
+- PPP FAQ #61: Before the Second Draw is disbursed, the borrower
+  must have used the full First Draw amount only for eligible
+  expenses.
